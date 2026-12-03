@@ -40,6 +40,13 @@ jobs:
       BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pinned 2026-10-22
+        with:
+          # The branch as it stands when the job STARTS, not the commit the trigger saw. A run that waits in the concurrency
+          # group behind another one otherwise checks out the tree from before that run's result (2026-12-03: a scheduled
+          # slot arrived at 07:31 UTC while the server's dispatched run was still reading; it started the second that run
+          # ended, did not see the day's result, verified the same day again for 74 minutes and failed at the rebase
+          # below, because both runs had added the same result files; the public result of the day was the first run's).
+          ref: main
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0, pinned 2026-10-22
         with:
           node-version: "22"
