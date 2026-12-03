@@ -60,3 +60,4 @@ it), the cached sequences are provably unchanged and the line says "full, cache 
 | 2026-11-30 07:36 | incremental | PASS (full, cache proof held) | 275 of 275 CANONICAL | head 21062 | Base complete, copies 1 of 1 | exit 0 |
 | 2026-12-01 07:37 | incremental | PASS (full, cache proof held) | 288 of 288 CANONICAL | head 21350 | Base complete, copies 1 of 1 | exit 0 |
 | 2026-12-02 03:55 | incremental | PASS (full, cache proof held) | 243 of 243 CANONICAL | head 21593 | Base complete, copies 1 of 1 | exit 0 |
+| 2026-12-03 07:40 | incremental | PASS (full, cache proof held) | 333 of 333 CANONICAL | head 21926 | Base complete, copies 1 of 1 | exit 0 |
