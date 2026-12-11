@@ -1,0 +1,89 @@
+# A rehearsal of the verifier on the public Solana archive endpoint, started by hand, that publishes nothing: the
+# committed bundle and (in incremental mode) a copy of the committed checkpoint, no Solana endpoint secret, no Base read,
+# the outcome in the job log. Nothing is committed and the repository's checkpoint is not moved.
+# Why (2026-12-11): the daily run moves off a keyed Solana endpoint to the public one (api.mainnet-beta.solana.com, the
+# reader's documented default). Whether a hosted runner's address is served there for a whole run, at what pace, and
+# what the endpoint's own rate limit headers say to that address, is measured here before the daily run depends on it.
+name: rehearse
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "incremental (the committed checkpoint with the cache proof) or full (from sequence 0)"
+        required: false
+        default: "incremental"
+      to:
+        description: "full mode only: the last sequence to read (a short run); empty reads to the head"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: rehearse
+  cancel-in-progress: false
+jobs:
+  rehearse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      STREAM: 46b69e107bc75175e86a336662311c6e198bbf0dab271c06bc5248888238f66d
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pinned 2026-10-22
+        with:
+          ref: main
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0, pinned 2026-10-22
+        with:
+          node-version: "22"
+      - name: The endpoint's rate limit headers, before the run
+        run: |
+          # twelve small calls a second apart: the headers name the limits, and how the remaining count moves shows the
+          # window they are counted over and how much of this address's budget other jobs are using
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            curl -sS -o /dev/null -D - --max-time 10 -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' https://api.mainnet-beta.solana.com | tr -d '\r' | grep -i -E '^(HTTP/|x-ratelimit-(tier|method-limit|method-remaining|rps-limit|rps-remaining)|retry-after)' | tr '\n' ' ' || true
+            echo
+            sleep 1
+          done
+      - name: Run the verifier on the public endpoint
+        env:
+          # the dispatch inputs reach the shell as environment variables, never as interpolated script text
+          MODE_INPUT: ${{ github.event.inputs.mode }}
+          TO_INPUT: ${{ github.event.inputs.to }}
+        run: |
+          case "$MODE_INPUT" in ""|incremental) MODE=incremental ;; full) MODE=full ;; *) echo "unknown mode" >&2; exit 1 ;; esac
+          case "$TO_INPUT" in "") TO="" ;; *[!0-9]*) echo "to takes a sequence number" >&2; exit 1 ;; *) TO="$TO_INPUT" ;; esac
+          if [ "$MODE" = "incremental" ] && [ -n "$TO" ]; then echo "to belongs to full mode" >&2; exit 1; fi
+          OUT="$RUNNER_TEMP/rehearsal.json"
+          ERR="$RUNNER_TEMP/rehearsal.err"
+          START=$(date +%s)
+          set +e
+          if [ "$MODE" = "full" ]; then
+            if [ -n "$TO" ]; then
+              node byk-verify.mjs --stream "$STREAM" --network mainnet --no-base --to "$TO" --json > "$OUT" 2> "$ERR"
+            else
+              node byk-verify.mjs --stream "$STREAM" --network mainnet --no-base --json > "$OUT" 2> "$ERR"
+            fi
+          else
+            cp state/checkpoint.json "$RUNNER_TEMP/checkpoint.json"
+            node byk-verify.mjs --stream "$STREAM" --network mainnet --checkpoint "$RUNNER_TEMP/checkpoint.json" --checkpoint-out "$RUNNER_TEMP/checkpoint-out.json" --cache-proof --no-base --json > "$OUT" 2> "$ERR"
+          fi
+          RC=$?
+          set -e
+          echo "mode $MODE, exit $RC, $(( $(date +%s) - START )) seconds"
+          node -e '
+            const fs = require("node:fs");
+            let r;
+            try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch (err) { console.log("no result: " + String(err && err.message ? err.message : err).slice(0, 200)); process.exit(0); }
+            const head = r.sequences && r.sequences.length ? r.sequences[r.sequences.length - 1].sequence : "none";
+            console.log(JSON.stringify({ as_of: r.as_of, verdict: r.verdict, passed: r.passed, incomplete: r.incomplete, checked: r.checked, canonical: r.canonical, head, cache_proof: r.cache_proof ?? null }));
+          ' "$OUT"
+          echo "--- stderr, last 40 lines"
+          tail -n 40 "$ERR"
+          echo "--- end of stderr"
+      - name: The endpoint's rate limit headers, after the run
+        if: always()
+        run: |
+          for i in 1 2 3; do
+            curl -sS -o /dev/null -D - --max-time 10 -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' https://api.mainnet-beta.solana.com | tr -d '\r' | grep -i -E '^(HTTP/|x-ratelimit-(tier|method-limit|method-remaining|rps-limit|rps-remaining)|retry-after)' | tr '\n' ' ' || true
+            echo
+            sleep 1
+          done
