@@ -5,7 +5,12 @@ checkpoint and, on Sundays, a FULL run from sequence 0. The JSON of each run sit
 reader checkpoint the next run continues from. A RESUMED run is not the full rc6 13.7 verdict: sequences before the checkpoint rely
 on the run that wrote it. From 19 Oct 2026 the daily run carries the rc6 13.7 cache proof (`--cache-proof`): when every data witness
 key before the checkpoint lists the same newest transaction the checkpoint recorded (or only failed and inadmissible ones after
-it), the cached sequences are provably unchanged and the line says "full, cache proof held".
+it), the cached sequences are provably unchanged and the line says "full, cache proof held". From 12 Dec 2026 the daily run
+no longer carries the proof (it had grown to 23,944 requests a day, see the repository's README): Monday to Saturday the line says
+"resumed" and the run reads Solana from the public archive endpoint without a key; when that attempt is not a clean pass, the day is
+read once more on a keyed endpoint and the line is that second attempt's (its commit message and the first line of the day's `.err`
+file say so). The Sunday run from sequence 0 says "full". Each JSON from that day on carries `solana_requests`: how many Solana
+requests the run sent and how many the endpoint refused for pace.
 
 | as of (UTC) | mode | verdict | sequences | head | Base witness | exit |
 |---|---|---|---|---|---|---|

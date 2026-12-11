@@ -2,7 +2,8 @@
 // Reads only the Solana and Base chains: no ByKaranteli API, no database. Pin the stream id and run
 //   node byk-verify.mjs --stream <64 hex stream id> --network mainnet
 // Options: --to <sequence>  --solana-rpc <url>  --base-rpc <url>  --base-scan windows|range  --base-from-block <n>
-//          --base-extension-hours <h>  --no-base  --json  --checkpoint <file>  --checkpoint-out <file>  --cache-proof  --help
+//          --base-extension-hours <h>  --no-base  --json  --checkpoint <file>  --checkpoint-out <file>  --cache-proof
+//          --solana-gap-ms <ms>  --solana-concurrency <n>  --help
 //          (SOLANA_RPC_URL and BASE_RPC_URL are read too)
 // Bundled, unminified, from ByKaranteli's src/scripts/byk-verify.ts with viem and @solana/web3.js; their
 // licences are at the end of this file. Protocol: BYK Data Layer v1.0.0-rc6. https://bykaranteli.com/proof
@@ -56079,34 +56080,30 @@ function assembleNewestList(cachedPart, from15, through, read) {
 async function proveCachedSequences(conn, streamId, stored, through, opts = {}) {
   const maxNew = opts.maxNew ?? CACHE_PROOF_MAX_NEW;
   const judge = opts.judge ?? ((tx, key) => admissiblePayload(tx, key, streamId));
-  const newest = [...stored];
-  let calls = 0;
-  let changed = 0;
-  let inadmissible = 0;
-  let checked = 0;
-  const fail = (sequence, reason) => ({ proven: false, checked, changed, inadmissible, calls, reason, sequence: sequence.toString(), newest });
-  for (let s = BigInt(0); s < through; s += BigInt(1)) {
-    const i = Number(s);
-    const sig = stored[i];
-    if (typeof sig !== "string" || sig.length === 0) return fail(s, `the checkpoint records no newest transaction for sequence ${s}; a full run with --checkpoint-out records every key`);
+  const concurrency = Number.isInteger(opts.concurrency) && opts.concurrency >= 1 ? opts.concurrency : 1;
+  const proveKey = async (s) => {
+    const k = { calls: 0, asked: false, changed: false, inadmissible: 0, moved: null, reason: null };
+    const stop = (reason) => ({ ...k, moved: null, reason });
+    const sig = stored[Number(s)];
+    if (typeof sig !== "string" || sig.length === 0) return stop(`the checkpoint records no newest transaction for sequence ${s}; a full run with --checkpoint-out records every key`);
     const key = witnessKey(streamId, WITNESS_KIND.DATA, s);
     const address = new import_web32.PublicKey(key);
     const head = await conn.getSignaturesForAddress(address, { limit: 1 }, "finalized");
-    calls++;
-    checked++;
-    if (head.length === 0) return fail(s, `sequence ${s} lists no transaction on this endpoint although the checkpoint saw one: the history is missing here, use an archive endpoint`);
+    k.calls++;
+    k.asked = true;
+    if (head.length === 0) return stop(`sequence ${s} lists no transaction on this endpoint although the checkpoint saw one: the history is missing here, use an archive endpoint`);
     const top = head[0].signature;
     if (top !== sig) {
-      changed++;
+      k.changed = true;
       const storedTx = await conn.getTransaction(sig, { commitment: "finalized", maxSupportedTransactionVersion: SOLANA_MAX_TRANSACTION_VERSION });
-      calls++;
-      if (!storedTx) return fail(s, `the transaction the checkpoint recorded for sequence ${s} (${sig}) is not retrievable on this endpoint: the history is missing here, use an archive endpoint`);
+      k.calls++;
+      if (!storedTx) return stop(`the transaction the checkpoint recorded for sequence ${s} (${sig}) is not retrievable on this endpoint: the history is missing here, use an archive endpoint`);
       let before;
       let examined = 0;
       let done = false;
       while (!done) {
         const page = await conn.getSignaturesForAddress(address, { until: sig, before, limit: PAGE }, "finalized");
-        calls++;
+        k.calls++;
         for (const x of page) {
           if (x.signature === sig) {
             done = true;
@@ -56114,23 +56111,67 @@ async function proveCachedSequences(conn, streamId, stored, through, opts = {}) 
           }
           examined++;
           if (x.err !== null) {
-            inadmissible++;
+            k.inadmissible++;
             continue;
           }
           const tx = await conn.getTransaction(x.signature, { commitment: "finalized", maxSupportedTransactionVersion: SOLANA_MAX_TRANSACTION_VERSION });
-          calls++;
-          if (!tx) return fail(s, `transaction ${x.signature} under sequence ${s} is listed but not retrievable on this endpoint`);
-          if (judge(tx, key)) return fail(s, `sequence ${s} has a new admissible anchor since the run that wrote the checkpoint (${x.signature}): the cached verdict may differ from a full evaluation, run without --checkpoint`);
-          inadmissible++;
+          k.calls++;
+          if (!tx) return stop(`transaction ${x.signature} under sequence ${s} is listed but not retrievable on this endpoint`);
+          if (judge(tx, key)) return stop(`sequence ${s} has a new admissible anchor since the run that wrote the checkpoint (${x.signature}): the cached verdict may differ from a full evaluation, run without --checkpoint`);
+          k.inadmissible++;
         }
-        if (examined > maxNew) return fail(s, `more than ${maxNew} new transactions under sequence ${s} since the checkpoint: not bounded, run without --checkpoint`);
+        if (examined > maxNew) return stop(`more than ${maxNew} new transactions under sequence ${s} since the checkpoint: not bounded, run without --checkpoint`);
         if (page.length < PAGE) done = true;
         if (!done) before = page[page.length - 1].signature;
       }
-      newest[i] = top;
+      k.moved = top;
     }
     if (opts.onKey) await opts.onKey(s);
+    return k;
+  };
+  const tallies = [];
+  const failures = [];
+  const round = { next: BigInt(0), ended: false };
+  const asker = async () => {
+    while (!round.ended && round.next < through) {
+      const s = round.next;
+      round.next += BigInt(1);
+      try {
+        const k = await proveKey(s);
+        tallies[Number(s)] = k;
+        if (k.reason !== null) round.ended = true;
+      } catch (error) {
+        failures.push({ sequence: s, error });
+        round.ended = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => asker()));
+  let stopAt = null;
+  for (let s = BigInt(0); s < round.next; s += BigInt(1)) {
+    if (tallies[Number(s)]?.reason != null) {
+      stopAt = s;
+      break;
+    }
   }
+  let failedAt = null;
+  for (const f of failures) if (failedAt === null || f.sequence < failedAt.sequence) failedAt = f;
+  if (failedAt !== null && (stopAt === null || failedAt.sequence < stopAt)) throw failedAt.error;
+  const newest = [...stored];
+  let calls = 0;
+  let changed = 0;
+  let inadmissible = 0;
+  let checked = 0;
+  const last = stopAt !== null ? stopAt : through - BigInt(1);
+  for (let s = BigInt(0); s <= last; s += BigInt(1)) {
+    const k = tallies[Number(s)];
+    calls += k.calls;
+    if (k.asked) checked++;
+    if (k.changed) changed++;
+    inadmissible += k.inadmissible;
+    if (k.moved !== null) newest[Number(s)] = k.moved;
+  }
+  if (stopAt !== null) return { proven: false, checked, changed, inadmissible, calls, reason: tallies[Number(stopAt)].reason, sequence: stopAt.toString(), newest };
   return { proven: true, checked, changed, inadmissible, calls, reason: null, sequence: null, newest };
 }
 
@@ -56178,6 +56219,46 @@ function alHeadChanged(cp, head) {
   return same ? null : `the authorization log read now differs from the one the checkpoint recorded (head ${cp.al_head.log_seq} then, ${head.logSeq} now): either governance acted since, which can change what earlier sequences resolve to, or this resumed run's bounded Base scan could not see a log entry anchored only on Base; run a full verification without --checkpoint (with --base-scan range on an endpoint that allows thousands of blocks per call if the entry may be on Base only, since windows mode cannot see a copy without a Solana twin)`;
 }
 
+// src/lib/byk-chain/polite-fetch.ts
+var SOLANA_REQUEST_GAP_MS = 125;
+var SOLANA_REQUEST_MAX_TRIES = 8;
+var PAUSE_FIRST_MS = 500;
+var PAUSE_MAX_MS = 16e3;
+function refusalPauseMs(attempt) {
+  return Math.min(PAUSE_MAX_MS, PAUSE_FIRST_MS * 2 ** attempt);
+}
+function politeFetch(opts = {}) {
+  const gapMs = opts.gapMs ?? SOLANA_REQUEST_GAP_MS;
+  const maxTries = opts.maxTries ?? SOLANA_REQUEST_MAX_TRIES;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const now = opts.now ?? (() => Date.now());
+  const sleep3 = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const tally = opts.tally;
+  let next = 0;
+  let heldUntil = 0;
+  return async (input, init) => {
+    for (let attempt = 0; ; attempt++) {
+      for (; ; ) {
+        const t = now();
+        const at = Math.max(next, t);
+        next = at + gapMs;
+        if (at > t) await sleep3(at - t);
+        if (now() >= heldUntil) break;
+      }
+      if (tally) tally.sent++;
+      const res = await fetchImpl(input, init);
+      if (res.status === 429 && tally) tally.refused++;
+      if (res.status !== 429 || attempt + 1 >= maxTries) return res;
+      try {
+        await res.body?.cancel();
+      } catch {
+      }
+      heldUntil = Math.max(heldUntil, now() + refusalPauseMs(attempt));
+      next = Math.max(next, heldUntil);
+    }
+  };
+}
+
 // src/lib/byk-chain/redact.ts
 var URL_IN_TEXT = /\b((?:https?|wss?):\/\/)([^\s"'<>`)[\]]+)/gi;
 var MARKER = "[redacted]";
@@ -56200,6 +56281,21 @@ function endpointHost(url) {
 }
 function oneLine(text, max = 200) {
   return redactUrls(text).replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+// src/lib/byk-chain/rounds.ts
+async function walkInRounds(from15, to, concurrency, read, take) {
+  const width = Number.isInteger(concurrency) && concurrency >= 1 ? concurrency : 1;
+  for (let first = from15; first <= to; first += BigInt(width)) {
+    const round = [];
+    for (let s = first; s <= to && round.length < width; s += BigInt(1)) round.push(s);
+    const settled = await Promise.allSettled(round.map((s) => read(s)));
+    for (let i = 0; i < round.length; i++) {
+      const outcome = settled[i];
+      if (outcome.status === "rejected") throw outcome.reason;
+      if (!take(round[i], outcome.value)) return;
+    }
+  }
 }
 
 // src/lib/byk-chain/windows.ts
@@ -56271,20 +56367,16 @@ var USAGE = `byk-verify: independent verifier of a BYK Data Layer stream (reads 
                               when nothing new was anchored under any of them (failed and inadmissible transactions
                               do not count), the cached sequences are provably unchanged and the verdict is FULL under
                               rc6 13.7 instead of RESUMED; a full run with --checkpoint-out records the signatures
+    --solana-gap-ms <ms>      the least time between the starts of two Solana requests (10 to 5000, default 125:
+                              about eight a second). The public endpoint allows ten requests per ten seconds of
+                              each of the two history calls: 550 asks at the pace it allows, the default runs into
+                              its refusals and waits them out
+    --solana-concurrency <n>  how many Solana questions may wait for their answers at a time (1 to 32, default 1:
+                              one after the other); a larger number shortens a run only on an endpoint that answers
+                              slowly and allows the pace
   Exit code 0 only when every checked sequence is CANONICAL and no Solana enumeration was incomplete.`;
-function politeFetch(minGapMs = 125, maxTries = 8) {
-  let next = 0;
-  return async (input, init) => {
-    for (let attempt = 0; ; attempt++) {
-      const wait2 = next - Date.now();
-      next = Math.max(next, Date.now()) + minGapMs;
-      if (wait2 > 0) await sleep2(wait2);
-      const res = await fetch(input, init);
-      if (res.status !== 429 || attempt + 1 >= maxTries) return res;
-      await sleep2(Math.min(16e3, 500 * 2 ** attempt));
-    }
-  };
-}
+var SOLANA_CONCURRENCY = 1;
+var SEQUENCE_REST_MS = 120;
 var errorText = (err) => redactUrls(messageOf(err));
 async function main() {
   if (has("help")) {
@@ -56310,6 +56402,12 @@ async function main() {
   if (extensionArg !== void 0 && baseMode === "range") throw new Error("--base-extension-hours belongs to windows mode: range mode reads every block and extends nothing");
   const extensionMs = extensionArg !== void 0 ? BigInt(extensionArg) * BigInt(36e5) : WINDOW_EXTENSION_MS;
   const json = has("json");
+  const concurrencyArg = arg("solana-concurrency");
+  if (concurrencyArg !== void 0 && (!/^\d{1,2}$/.test(concurrencyArg) || Number(concurrencyArg) < 1 || Number(concurrencyArg) > 32)) throw new Error("--solana-concurrency takes a whole number from 1 to 32");
+  const concurrency = concurrencyArg !== void 0 ? Number(concurrencyArg) : SOLANA_CONCURRENCY;
+  const gapArg = arg("solana-gap-ms");
+  if (gapArg !== void 0 && (!/^\d{1,4}$/.test(gapArg) || Number(gapArg) < 10 || Number(gapArg) > 5e3)) throw new Error("--solana-gap-ms takes a whole number of milliseconds from 10 to 5000");
+  const gapMs = gapArg !== void 0 ? Number(gapArg) : SOLANA_REQUEST_GAP_MS;
   const cpPath = arg("checkpoint");
   let cpText = null;
   if (cpPath !== void 0) {
@@ -56326,7 +56424,8 @@ async function main() {
   const say = (line) => {
     if (!json) console.log(line);
   };
-  const conn = new import_web33.Connection(solRpc, { commitment: "finalized", disableRetryOnRateLimit: true, fetch: politeFetch() });
+  const solanaRequests = { sent: 0, refused: 0 };
+  const conn = new import_web33.Connection(solRpc, { commitment: "finalized", disableRetryOnRateLimit: true, fetch: politeFetch({ tally: solanaRequests, gapMs }) });
   await assertSolanaNetwork(conn, base58Decode(mainnet ? SOLANA_MAINNET_GENESIS_B58 : SOLANA_DEVNET_GENESIS_B58));
   let incomplete = false;
   const firstAvailable = await conn.getFirstAvailableBlock();
@@ -56399,7 +56498,7 @@ async function main() {
     else {
       say(`cache proof    asking the ${seed.sequence} data witness keys before the checkpoint for their newest transaction (one call each, rc6 13.7)`);
       try {
-        proof = await proveCachedSequences(conn, streamId, stored, seed.sequence);
+        proof = await proveCachedSequences(conn, streamId, stored, seed.sequence, { concurrency });
       } catch (err) {
         proof = unprovable(`the proof stopped on an endpoint error: ${oneLine(errorText(err), 300)}`, stored);
       }
@@ -56418,9 +56517,12 @@ async function main() {
   const witness = /* @__PURE__ */ new Map();
   const dataSolana = /* @__PURE__ */ new Map();
   let emptyRun = 0;
-  for (let s = from15; s <= to; s += BigInt(1)) {
-    const k = witnessKey(streamId, WITNESS_KIND.DATA, s);
-    const sol = await readAnchors(conn, k, streamId);
+  const readSequence = async (s) => {
+    const sol = await readAnchors(conn, witnessKey(streamId, WITNESS_KIND.DATA, s), streamId);
+    if (concurrency === 1) await sleep2(SEQUENCE_REST_MS);
+    return sol;
+  };
+  await walkInRounds(from15, to, concurrency, readSequence, (s, sol) => {
     incomplete ||= !sol.complete;
     newestBySeq.set(s, sol.newestSignature);
     const data = sol.anchors.filter((a) => a.payload.kind === "data");
@@ -56429,9 +56531,8 @@ async function main() {
     if (firstData && firstData.kind === "data") dataSolana.set(s, { anchors: data, manifest: parseManifest(firstData.manifest) });
     witness.set(s.toString(), { solana: data.length, base: 0, slot: data[0]?.slot ?? null, timeSec: data[0]?.blockTimeSec ?? null });
     emptyRun = data.length === 0 ? emptyRun + 1 : 0;
-    if (arg("to") === void 0 && emptyRun >= 3) break;
-    await sleep2(120);
-  }
+    return !(arg("to") === void 0 && emptyRun >= 3);
+  });
   const fixedSkipped = cp?.base_fixed_windows === true;
   const windowsThroughBefore = cp ? checkpointWindowsThrough(cp) : BigInt(-1);
   let unplacedFixed = 0;
@@ -56542,7 +56643,7 @@ async function main() {
   }
   const baseSummary = baseScan ? { mode: "range", from: baseScan.scannedFrom.toString(), to: baseScan.scannedTo.toString(), calls: baseScan.calls, complete: baseScan.complete, stop: baseScan.stopReason } : baseWindows ? { mode: "windows", copies: baseWindows.copies.length, windows: baseWindows.windows.length, found: baseWindows.found, missing: baseWindows.missing, open: baseWindows.open, not_walked: baseWindows.notWalked, unplaced: unplacedFixed, fixed_windows_from_checkpoint: fixedSkipped, calls: baseWindows.calls, chunk: baseWindows.chunkUsed.toString(), latest_block: baseWindows.latestBlock.toString(), block_reads: baseWindows.blockReads, complete: baseWindows.complete, stop: baseWindows.stopReason, error: baseWindows.error !== null ? oneLine(baseWindows.error, 400) : null } : null;
   const verdict = seed === void 0 || proof?.proven === true && !incomplete ? "full" : "resumed";
-  if (json) console.log(JSON.stringify({ stream_id: streamHex, network, as_of: new Date(Number(asOf)).toISOString(), s_max: sMax.toString(), al_status: al.status, incomplete, base_scan_incomplete: baseIncomplete, base_scan_error: baseError, base_scan: baseSummary, base_copies: baseWindows ? baseWindows.copies : null, base_windows: baseWindows ? baseWindows.windows : null, verdict, cache_proof: proof ? { proven: proof.proven, witness: "solana", checked: proof.checked, changed: proof.changed, inadmissible: proof.inadmissible, calls: proof.calls, reason: proof.reason, sequence: proof.sequence } : null, resolved_from: cp ? { sequence: cp.sequence, commitment: cp.commitment, note: verdict === "full" ? "reader checkpoint from an earlier run: sequences before it were not re-read, but every data witness key before it was shown to carry nothing new on the Solana witness since that run (cache proof), so the cached results are provably identical to a full evaluation and this is a full verdict under rc6 13.7" : proof?.proven ? "reader checkpoint from an earlier run: the cache proof held, but a Solana enumeration of this run was incomplete, so this is a resumed verdict" : "reader checkpoint from an earlier run: sequences before it were not re-read, so this is a resumed verdict, not the full rc6 13.7 one" } : null, checkpoint_written: written ? { path: cpOut, sequence: written.sequence } : null, checkpoint_kept: cpOut !== void 0 && !written ? baseUnread ? "the Base witness was not read" : !passed ? "the run did not pass" : heldBy !== null ? `the Base window of sequence ${heldBy} is not walked yet` : "nothing to write" : null, checkpoint_held_before: written && heldBy !== null && BigInt(written.sequence) < head ? heldBy.toString() : null, checked, canonical, passed, sequences: rows }, null, 1));
+  if (json) console.log(JSON.stringify({ stream_id: streamHex, network, as_of: new Date(Number(asOf)).toISOString(), s_max: sMax.toString(), al_status: al.status, incomplete, base_scan_incomplete: baseIncomplete, base_scan_error: baseError, base_scan: baseSummary, base_copies: baseWindows ? baseWindows.copies : null, base_windows: baseWindows ? baseWindows.windows : null, verdict, cache_proof: proof ? { proven: proof.proven, witness: "solana", checked: proof.checked, changed: proof.changed, inadmissible: proof.inadmissible, calls: proof.calls, reason: proof.reason, sequence: proof.sequence } : null, resolved_from: cp ? { sequence: cp.sequence, commitment: cp.commitment, note: verdict === "full" ? "reader checkpoint from an earlier run: sequences before it were not re-read, but every data witness key before it was shown to carry nothing new on the Solana witness since that run (cache proof), so the cached results are provably identical to a full evaluation and this is a full verdict under rc6 13.7" : proof?.proven ? "reader checkpoint from an earlier run: the cache proof held, but a Solana enumeration of this run was incomplete, so this is a resumed verdict" : "reader checkpoint from an earlier run: sequences before it were not re-read, so this is a resumed verdict, not the full rc6 13.7 one" } : null, checkpoint_written: written ? { path: cpOut, sequence: written.sequence } : null, checkpoint_kept: cpOut !== void 0 && !written ? baseUnread ? "the Base witness was not read" : !passed ? "the run did not pass" : heldBy !== null ? `the Base window of sequence ${heldBy} is not walked yet` : "nothing to write" : null, checkpoint_held_before: written && heldBy !== null && BigInt(written.sequence) < head ? heldBy.toString() : null, checked, canonical, passed, solana_requests: { sent: solanaRequests.sent, refused: solanaRequests.refused }, sequences: rows }, null, 1));
   else {
     for (const r of rows) say(`seq ${String(r.sequence).padStart(5)}  ${String(r.state).padEnd(10)} ${String(r.commitment ?? "-").slice(0, 16)}  ${String(r.status ?? "-").padEnd(8)} records ${String(r.records ?? "-").padStart(3)}  end ${r.window_end ?? "-"}  solana x${r.solana_anchors}${Number(r.base_anchors) ? ` base x${r.base_anchors}` : ""}  anchored +${r.anchored_after_s ?? "?"} s${r.late ? " LATE" : ""}${r.flags.length ? "  [" + r.flags.join(",") + "]" : ""}`);
     if (seed && checked === 0) say(`no sequence after the checkpoint at ${seed.sequence} is anchored yet; the checkpoint is carried forward`);
@@ -56551,7 +56652,7 @@ async function main() {
 ${canonical} of ${checked} sequences CANONICAL${seed ? ` after the reader checkpoint at ${seed.sequence} (${verdict === "full" ? "FULL verdict, cache proof held" : "RESUMED verdict"})` : ""} \xB7 stream head is sequence ${head} of a possible ${sMax} at this time (a gap manifest covers many windows in one sequence)${baseTail}${incomplete ? " \xB7 a Solana enumeration was INCOMPLETE" : ""}`);
     if (written) say(`checkpoint     written to ${cpOut}: sequence ${written.sequence}${BigInt(written.sequence) < head ? ` (held before sequence ${heldBy}, whose Base window is not walked yet: the next run reads it again)` : ""}${written.newest_signatures ? `, ${written.newest_signatures.length} newest signatures recorded for the cache proof` : ", no newest-signature list (a full run records one)"}, next run continues from there`);
     else if (cpOut !== void 0 && baseUnread) say(`checkpoint     not written: the Base witness was not read in this run; the previous checkpoint stands`);
-    say(`read from ${endpointHost(solRpc)}${useBase ? " and " + endpointHost(baseNet.rpcUrl) : ""} \xB7 window length ${Number(EPOCH_MS) / 1e3} s`);
+    say(`read from ${endpointHost(solRpc)}${useBase ? " and " + endpointHost(baseNet.rpcUrl) : ""} \xB7 window length ${Number(EPOCH_MS) / 1e3} s \xB7 ${solanaRequests.sent} Solana requests${solanaRequests.refused ? `, ${solanaRequests.refused} of them answered 429 (too many requests) and were asked again after a pause` : ""}`);
   }
   process.exit(passed ? 0 : 1);
 }

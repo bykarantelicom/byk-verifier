@@ -13,8 +13,19 @@
  * Usage: npx tsx src/scripts/byk-verify.ts --stream <64 hex> [--network devnet|mainnet] [--to <sequence>]
  *        (readers run the same code as one file: node byk-verify.mjs ..., see scripts/byk-verify-bundle.mjs)
  *        [--solana-rpc <url>] [--base-rpc <url>] [--base-scan windows|range] [--base-from-block <n>] [--no-base] [--json]
- *        [--base-extension-hours <h>] [--checkpoint <file>] [--checkpoint-out <file>] [--cache-proof] [--help]
+ *        [--base-extension-hours <h>] [--checkpoint <file>] [--checkpoint-out <file>] [--cache-proof]
+ *        [--solana-gap-ms <ms>] [--solana-concurrency <n>] [--help]
  * Environment: SOLANA_RPC_URL and BASE_RPC_URL stand in for the two --rpc flags on mainnet.
+ * Solana, how fast (2026-12-11): a request starts no sooner than --solana-gap-ms after the one before it (125 ms by
+ * default, about eight a second; lib/byk-chain/polite-fetch.ts), and --solana-concurrency of them may be waiting for
+ * their answers at a time (one by default: each question waits for the answer before it, as in every version before
+ * that day): the data witness keys of a run and the keys of the cache proof are independent questions. Which of the
+ * two bounds a run is the endpoint's business. The public archive endpoint allows an address ten requests per ten
+ * seconds of each of the two history methods (getSignaturesForAddress, getTransaction: its own headers on that day),
+ * so a run there reads about one sequence a second at best whatever the options (its answers about older history take
+ * about a second each as well); a refusal for pace is waited out, and a gap of 550 ms asks at the pace that endpoint
+ * allows instead of into its refusals. A larger concurrency shortens a run on a keyed archive endpoint that answers
+ * slowly and allows the pace. What is read, and the order it is judged in, does not depend on either option.
  * Beta profile: every manifest is on Solana, one a day on Base, so Solana carries the range and Base is
  * checked for the genesis core, the log entries and whichever manifests it holds. A Base endpoint that cannot
  * be read (throttled, down, pruned) is reported as an incomplete Base scan and never changes the verdict.
@@ -51,7 +62,9 @@ import {
 import { assertBaseRpc, type BaseAnchor, BASE_MAINNET_RPC, BASE_SEPOLIA_RPC, type BaseNetwork, FIXED_WINDOW_BEFORE_MS, messageOf, type RangeScan, type RangeStart, scanStreamAttestations, scanWitnessWindows, WINDOW_AFTER_MS, WINDOW_EXTENSION_MS, type WindowSpec, type WindowsScan } from "./byk-chain/base";
 import { assembleNewestList, type CacheProof, proveCachedSequences, unprovable } from "./byk-chain/cache-proof";
 import { alHeadChanged, CHECKPOINT_BASE_REWIND_MS, type CheckpointFile, checkpointBaseScanned, checkpointCommitment, checkpointWindowsThrough, parseCheckpoint } from "./byk-chain/checkpoint";
+import { politeFetch, type PoliteFetchTally, SOLANA_REQUEST_GAP_MS } from "./byk-chain/polite-fetch";
 import { endpointHost, oneLine, redactUrls } from "./byk-chain/redact";
+import { walkInRounds } from "./byk-chain/rounds";
 import { assertSolanaNetwork, readAnchors, SOLANA_DEVNET_RPC, type SolanaAnchor, witnessAddress } from "./byk-chain/solana";
 import { checkpointSequence, dataCopyWindows, fixedCopyWindow, windowsMarks } from "./byk-chain/windows";
 
@@ -86,25 +99,21 @@ const USAGE = `byk-verify: independent verifier of a BYK Data Layer stream (read
                               when nothing new was anchored under any of them (failed and inadmissible transactions
                               do not count), the cached sequences are provably unchanged and the verdict is FULL under
                               rc6 13.7 instead of RESUMED; a full run with --checkpoint-out records the signatures
+    --solana-gap-ms <ms>      the least time between the starts of two Solana requests (10 to 5000, default 125:
+                              about eight a second). The public endpoint allows ten requests per ten seconds of
+                              each of the two history calls: 550 asks at the pace it allows, the default runs into
+                              its refusals and waits them out
+    --solana-concurrency <n>  how many Solana questions may wait for their answers at a time (1 to 32, default 1:
+                              one after the other); a larger number shortens a run only on an endpoint that answers
+                              slowly and allows the pace
   Exit code 0 only when every checked sequence is CANONICAL and no Solana enumeration was incomplete.`;
 
-/* Public Solana endpoints rate-limit hard. web3.js retries a 429 on its own but prints a line for every retry, which
- * buried the verdict under dozens of "Server responded with 429" lines. This fetch keeps a steady pace (about eight
- * requests a second) and waits out a 429 quietly with a growing pause; after eight refusals it hands the 429 back so
- * the run fails loudly instead of hanging. */
-function politeFetch(minGapMs = 125, maxTries = 8): typeof fetch {
-  let next = 0;
-  return async (input, init) => {
-    for (let attempt = 0; ; attempt++) {
-      const wait = next - Date.now();
-      next = Math.max(next, Date.now()) + minGapMs;
-      if (wait > 0) await sleep(wait);
-      const res = await fetch(input, init);
-      if (res.status !== 429 || attempt + 1 >= maxTries) return res;
-      await sleep(Math.min(16_000, 500 * 2 ** attempt));
-    }
-  };
-}
+/** How many Solana questions wait for their answers at a time unless --solana-concurrency says otherwise: one, each
+ *  question after the answer before it, as every version before 2026-12-11 asked. */
+const SOLANA_CONCURRENCY = 1;
+/** The rest after every sequence of the walk when the questions are asked one after the other: what every version
+ *  before 2026-12-11 took, kept so that the default reader's pace on an endpoint is the one it always had. */
+const SEQUENCE_REST_MS = 120;
 
 const errorText = (err: unknown): string => redactUrls(messageOf(err));
 
@@ -139,6 +148,12 @@ async function main(): Promise<void> {
   if (extensionArg !== undefined && baseMode === "range") throw new Error("--base-extension-hours belongs to windows mode: range mode reads every block and extends nothing");
   const extensionMs = extensionArg !== undefined ? BigInt(extensionArg) * BigInt(3_600_000) : WINDOW_EXTENSION_MS;
   const json = has("json");
+  const concurrencyArg = arg("solana-concurrency");
+  if (concurrencyArg !== undefined && (!/^\d{1,2}$/.test(concurrencyArg) || Number(concurrencyArg) < 1 || Number(concurrencyArg) > 32)) throw new Error("--solana-concurrency takes a whole number from 1 to 32");
+  const concurrency = concurrencyArg !== undefined ? Number(concurrencyArg) : SOLANA_CONCURRENCY;
+  const gapArg = arg("solana-gap-ms");
+  if (gapArg !== undefined && (!/^\d{1,4}$/.test(gapArg) || Number(gapArg) < 10 || Number(gapArg) > 5000)) throw new Error("--solana-gap-ms takes a whole number of milliseconds from 10 to 5000");
+  const gapMs = gapArg !== undefined ? Number(gapArg) : SOLANA_REQUEST_GAP_MS;
   const cpPath = arg("checkpoint");
   let cpText: string | null = null;
   if (cpPath !== undefined) {
@@ -155,7 +170,10 @@ async function main(): Promise<void> {
   const say = (line: string) => {
     if (!json) console.log(line);
   };
-  const conn = new Connection(solRpc, { commitment: "finalized", disableRetryOnRateLimit: true, fetch: politeFetch() });
+  /* Every Solana request of the run and the refusals (429) among them: the closing line and the JSON carry the two
+   * numbers, so a run that took long says whether the endpoint answered slowly or said no (2026-12-11). */
+  const solanaRequests: PoliteFetchTally = { sent: 0, refused: 0 };
+  const conn = new Connection(solRpc, { commitment: "finalized", disableRetryOnRateLimit: true, fetch: politeFetch({ tally: solanaRequests, gapMs }) });
   await assertSolanaNetwork(conn, base58Decode(mainnet ? SOLANA_MAINNET_GENESIS_B58 : SOLANA_DEVNET_GENESIS_B58));
   let incomplete = false;
   // how far back this endpoint's history reaches; 0 means an archive node
@@ -252,7 +270,7 @@ async function main(): Promise<void> {
     else {
       say(`cache proof    asking the ${seed.sequence} data witness keys before the checkpoint for their newest transaction (one call each, rc6 13.7)`);
       try {
-        proof = await proveCachedSequences(conn, streamId, stored, seed.sequence);
+        proof = await proveCachedSequences(conn, streamId, stored, seed.sequence, { concurrency });
       } catch (err) {
         /* the proof is optional: an endpoint error inside it leaves the verdict RESUMED instead of ending the run */
         proof = unprovable(`the proof stopped on an endpoint error: ${oneLine(errorText(err), 300)}`, stored);
@@ -274,9 +292,17 @@ async function main(): Promise<void> {
   const witness = new Map<string, { solana: number; base: number; slot: number | null; timeSec: number | null }>();
   const dataSolana = new Map<bigint, { anchors: SolanaAnchor[]; manifest: Manifest }>();
   let emptyRun = 0;
-  for (let s = from; s <= to; s += BigInt(1)) {
-    const k = witnessKey(streamId, WITNESS_KIND.DATA, s);
-    const sol = await readAnchors(conn, k, streamId);
+  /* The sequences are read `concurrency` at a time and taken in sequence order (lib/byk-chain/rounds.ts), so everything
+   * below meets them exactly as a walk one by one would. A round that runs past the stream's head has asked a few keys
+   * that list nothing; what it read beyond the third empty sequence in a row is dropped unseen, an endpoint error on
+   * such a key included. The pace is the endpoint wrapper's (polite-fetch.ts); asked one after the other, the walk
+   * also rests after every sequence, as it always did. */
+  const readSequence = async (s: bigint) => {
+    const sol = await readAnchors(conn, witnessKey(streamId, WITNESS_KIND.DATA, s), streamId);
+    if (concurrency === 1) await sleep(SEQUENCE_REST_MS);
+    return sol;
+  };
+  await walkInRounds(from, to, concurrency, readSequence, (s, sol) => {
     incomplete ||= !sol.complete;
     newestBySeq.set(s, sol.newestSignature);
     const data = sol.anchors.filter((a) => a.payload.kind === "data");
@@ -285,9 +311,8 @@ async function main(): Promise<void> {
     if (firstData && firstData.kind === "data") dataSolana.set(s, { anchors: data, manifest: parseManifest(firstData.manifest) });
     witness.set(s.toString(), { solana: data.length, base: 0, slot: data[0]?.slot ?? null, timeSec: data[0]?.blockTimeSec ?? null });
     emptyRun = data.length === 0 ? emptyRun + 1 : 0;
-    if (arg("to") === undefined && emptyRun >= 3) break; // the newest windows may simply not be anchored yet
-    await sleep(120);
-  }
+    return !(arg("to") === undefined && emptyRun >= 3); // three empty in a row: the newest windows may simply not be anchored yet
+  });
 
   /* 3b · the Base copies, windows mode: one or two windows per expected copy, placed from what was just read on Solana
    * (lib/byk-chain/windows.ts says where: a data manifest's copy right after the end of its window, the genesis core's and
@@ -450,7 +475,7 @@ async function main(): Promise<void> {
   /* FULL: every sequence read in this run, or the cached ones proven unchanged (rc6 13.7) and the rest enumerated to the end;
    * RESUMED otherwise. */
   const verdict: "full" | "resumed" = seed === undefined || (proof?.proven === true && !incomplete) ? "full" : "resumed";
-  if (json) console.log(JSON.stringify({ stream_id: streamHex, network, as_of: new Date(Number(asOf)).toISOString(), s_max: sMax.toString(), al_status: al.status, incomplete, base_scan_incomplete: baseIncomplete, base_scan_error: baseError, base_scan: baseSummary, base_copies: baseWindows ? baseWindows.copies : null, base_windows: baseWindows ? baseWindows.windows : null, verdict, cache_proof: proof ? { proven: proof.proven, witness: "solana", checked: proof.checked, changed: proof.changed, inadmissible: proof.inadmissible, calls: proof.calls, reason: proof.reason, sequence: proof.sequence } : null, resolved_from: cp ? { sequence: cp.sequence, commitment: cp.commitment, note: verdict === "full" ? "reader checkpoint from an earlier run: sequences before it were not re-read, but every data witness key before it was shown to carry nothing new on the Solana witness since that run (cache proof), so the cached results are provably identical to a full evaluation and this is a full verdict under rc6 13.7" : proof?.proven ? "reader checkpoint from an earlier run: the cache proof held, but a Solana enumeration of this run was incomplete, so this is a resumed verdict" : "reader checkpoint from an earlier run: sequences before it were not re-read, so this is a resumed verdict, not the full rc6 13.7 one" } : null, checkpoint_written: written ? { path: cpOut, sequence: written.sequence } : null, checkpoint_kept: cpOut !== undefined && !written ? (baseUnread ? "the Base witness was not read" : !passed ? "the run did not pass" : heldBy !== null ? `the Base window of sequence ${heldBy} is not walked yet` : "nothing to write") : null, checkpoint_held_before: written && heldBy !== null && BigInt(written.sequence) < head ? heldBy.toString() : null, checked, canonical, passed, sequences: rows }, null, 1));
+  if (json) console.log(JSON.stringify({ stream_id: streamHex, network, as_of: new Date(Number(asOf)).toISOString(), s_max: sMax.toString(), al_status: al.status, incomplete, base_scan_incomplete: baseIncomplete, base_scan_error: baseError, base_scan: baseSummary, base_copies: baseWindows ? baseWindows.copies : null, base_windows: baseWindows ? baseWindows.windows : null, verdict, cache_proof: proof ? { proven: proof.proven, witness: "solana", checked: proof.checked, changed: proof.changed, inadmissible: proof.inadmissible, calls: proof.calls, reason: proof.reason, sequence: proof.sequence } : null, resolved_from: cp ? { sequence: cp.sequence, commitment: cp.commitment, note: verdict === "full" ? "reader checkpoint from an earlier run: sequences before it were not re-read, but every data witness key before it was shown to carry nothing new on the Solana witness since that run (cache proof), so the cached results are provably identical to a full evaluation and this is a full verdict under rc6 13.7" : proof?.proven ? "reader checkpoint from an earlier run: the cache proof held, but a Solana enumeration of this run was incomplete, so this is a resumed verdict" : "reader checkpoint from an earlier run: sequences before it were not re-read, so this is a resumed verdict, not the full rc6 13.7 one" } : null, checkpoint_written: written ? { path: cpOut, sequence: written.sequence } : null, checkpoint_kept: cpOut !== undefined && !written ? (baseUnread ? "the Base witness was not read" : !passed ? "the run did not pass" : heldBy !== null ? `the Base window of sequence ${heldBy} is not walked yet` : "nothing to write") : null, checkpoint_held_before: written && heldBy !== null && BigInt(written.sequence) < head ? heldBy.toString() : null, checked, canonical, passed, solana_requests: { sent: solanaRequests.sent, refused: solanaRequests.refused }, sequences: rows }, null, 1));
   else {
     for (const r of rows) say(`seq ${String(r.sequence).padStart(5)}  ${String(r.state).padEnd(10)} ${String(r.commitment ?? "-").slice(0, 16)}  ${String(r.status ?? "-").padEnd(8)} records ${String(r.records ?? "-").padStart(3)}  end ${r.window_end ?? "-"}  solana x${r.solana_anchors}${Number(r.base_anchors) ? ` base x${r.base_anchors}` : ""}  anchored +${r.anchored_after_s ?? "?"} s${r.late ? " LATE" : ""}${(r.flags as string[]).length ? "  [" + (r.flags as string[]).join(",") + "]" : ""}`);
     if (seed && checked === 0) say(`no sequence after the checkpoint at ${seed.sequence} is anchored yet; the checkpoint is carried forward`);
@@ -458,7 +483,7 @@ async function main(): Promise<void> {
     say(`\n${canonical} of ${checked} sequences CANONICAL${seed ? ` after the reader checkpoint at ${seed.sequence} (${verdict === "full" ? "FULL verdict, cache proof held" : "RESUMED verdict"})` : ""} · stream head is sequence ${head} of a possible ${sMax} at this time (a gap manifest covers many windows in one sequence)${baseTail}${incomplete ? " · a Solana enumeration was INCOMPLETE" : ""}`);
     if (written) say(`checkpoint     written to ${cpOut}: sequence ${written.sequence}${BigInt(written.sequence) < head ? ` (held before sequence ${heldBy}, whose Base window is not walked yet: the next run reads it again)` : ""}${written.newest_signatures ? `, ${written.newest_signatures.length} newest signatures recorded for the cache proof` : ", no newest-signature list (a full run records one)"}, next run continues from there`);
     else if (cpOut !== undefined && baseUnread) say(`checkpoint     not written: the Base witness was not read in this run; the previous checkpoint stands`);
-    say(`read from ${endpointHost(solRpc)}${useBase ? " and " + endpointHost(baseNet.rpcUrl) : ""} · window length ${Number(EPOCH_MS) / 1000} s`);
+    say(`read from ${endpointHost(solRpc)}${useBase ? " and " + endpointHost(baseNet.rpcUrl) : ""} · window length ${Number(EPOCH_MS) / 1000} s · ${solanaRequests.sent} Solana requests${solanaRequests.refused ? `, ${solanaRequests.refused} of them answered 429 (too many requests) and were asked again after a pause` : ""}`);
   }
   process.exit(passed ? 0 : 1);
 }

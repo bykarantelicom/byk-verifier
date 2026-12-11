@@ -1,13 +1,22 @@
 # Independent daily verification of the BYK Data Layer BETA1 stream, run outside ByKaranteli's servers.
-# Every day: a run from the committed checkpoint (only the sequences since the last run are read) with the rc6 13.7 cache
-# proof: every data witness key before the checkpoint is asked for its newest transaction (one call each) and compared with
-# the one the checkpoint recorded; nothing new under any of them makes the day's verdict FULL, otherwise it stays RESUMED.
-# Every Sunday: a FULL run from sequence 0 (the rc6 13.7 verdict on the Solana evidence; needs an archive Solana endpoint,
-# hours on a public one). Base is read in windows mode on both days: one short block range per expected copy, which the
-# keyed free endpoint in BASE_RPC_URL completes (it allows ten blocks per eth_getLogs call). Both runs look six hours
-# beyond a window with no copy. Until 2026-11-11 the Sunday run looked 24 hours beyond: at Base's five blocks a second
-# (since 5 Nov 2026) that is 432,000 blocks, 43,200 calls on this endpoint for one copy, more than the pass's budget, so
-# the copy would end not walked and hold the checkpoint back every week; six hours is 10,800 calls and settles it.
+# Monday to Saturday: a run from the committed checkpoint. Only the sequences since the last run are read, the verdict
+# is RESUMED (the sequences before the checkpoint rely on the run that wrote it), and Solana is read from the public
+# archive endpoint (https://api.mainnet-beta.solana.com, the reader's default: no key), at the pace that endpoint
+# allows. When that attempt is not a clean pass (scripts/judge-result.mjs), a second job reads the day once more, from
+# the same checkpoint, on the keyed endpoint in the SOLANA_RPC_URL secret, and its result is the one committed; the
+# note at the top of the day's .err file and the commit message say so (scripts/run-day.sh says why a second endpoint
+# may change the answer and never weakens it).
+# Every Sunday: a FULL run from sequence 0 (the rc6 13.7 verdict on the Solana evidence), on the keyed endpoint: the
+# public one allows about one sequence a second, seven hours for the stream as it stood on 11 Dec 2026.
+# From 19 Oct to 11 Dec 2026 the daily run also carried the rc6 13.7 cache proof (one question for every sequence since
+# genesis, which made each day's verdict FULL) and every run read the keyed endpoint. On 11 Dec the proof was 23,944
+# questions a day and 288 more every day: more than the public endpoint answers in a job's time, and most of the keyed
+# free plan's allowance, which other readers of ours share. scripts/run-day.sh has the numbers.
+# Base is read in windows mode on both days: one short block range per expected copy, which the keyed free endpoint in
+# BASE_RPC_URL completes (it allows ten blocks per eth_getLogs call). Both runs look six hours beyond a window with no
+# copy. Until 2026-11-11 the Sunday run looked 24 hours beyond: at Base's five blocks a second (since 5 Nov 2026) that
+# is 432,000 blocks, 43,200 calls on this endpoint for one copy, more than the pass's budget, so the copy would end
+# not walked and hold the checkpoint back every week; six hours is 10,800 calls and settles it.
 # Results and the checkpoint are committed back to this repository, so the history of verdicts is public.
 name: verify
 on:
@@ -34,9 +43,15 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 340
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      day: ${{ steps.mode.outputs.day }}
+      # the keyed endpoint's job runs: a daily run whose public attempt was not clean, or a run from sequence 0
+      again: ${{ steps.judge.outputs.again == 'true' || steps.sunday.outputs.again == 'true' }}
+      # how the public attempt ended; empty for a run that had none
+      why: ${{ steps.judge.outputs.why }}
     env:
       STREAM: 46b69e107bc75175e86a336662311c6e198bbf0dab271c06bc5248888238f66d
-      SOLANA_RPC_URL: ${{ secrets.SOLANA_RPC_URL }}
       BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pinned 2026-10-22
@@ -46,7 +61,10 @@ jobs:
           # slot arrived at 07:31 UTC while the server's dispatched run was still reading; it started the second that run
           # ended, did not see the day's result, verified the same day again for 74 minutes and failed at the rebase
           # below, because both runs had added the same result files; the public result of the day was the first run's).
-          ref: main
+          # The branch is the one the run was started on: main for every scheduled run and for the server's dispatch. A
+          # run dispatched by hand on another branch is a rehearsal: it reads that branch's reader and checkpoint and
+          # commits its result to that branch alone (2026-12-11).
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0, pinned 2026-10-22
         with:
           node-version: "22"
@@ -74,39 +92,98 @@ jobs:
           echo "day=$DAY" >> "$GITHUB_OUTPUT"
           echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
           [ "$SKIP" = "true" ] && echo "the day's $MODE result is already committed: this scheduled slot has nothing to do" || true
-      - name: Run the verifier
+      - name: Run the verifier on the public Solana endpoint
         id: run
-        if: steps.mode.outputs.skip != 'true'
+        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'incremental'
         continue-on-error: true
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          DAY: ${{ steps.mode.outputs.day }}
+        # The script stops this attempt itself after an hour (a day is minutes): a run the public endpoint slows to a
+        # crawl is still judged below and handed to the keyed endpoint's job, instead of the job ending with nothing.
+        run: bash scripts/run-day.sh "$MODE" "$DAY" public
+      - name: Is this attempt the day's result
+        id: judge
+        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'incremental'
+        env:
+          OUT: ${{ steps.run.outputs.out }}
+          RC: ${{ steps.run.outputs.rc }}
+          # true when the repository holds a keyed endpoint for a second attempt (the value itself is not read here)
+          KEYED: ${{ secrets.SOLANA_RPC_URL != '' }}
+          MODE: ${{ steps.mode.outputs.mode }}
+        run: node scripts/judge-result.mjs "$OUT" "$RC" "$KEYED" "$MODE"
+      - name: A run from sequence 0 goes to the keyed endpoint's job
+        id: sunday
+        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'full'
         run: |
-          mkdir -p results state
-          DAY="${{ steps.mode.outputs.day }}"
-          if [ "${{ steps.mode.outputs.mode }}" = "full" ]; then
-            OUT="results/$DAY-full.json"
-            node byk-verify.mjs --stream "$STREAM" --network mainnet --checkpoint-out state/checkpoint.json --json > "$OUT" 2> "results/$DAY-full.err"
-          else
-            OUT="results/$DAY.json"
-            node byk-verify.mjs --stream "$STREAM" --network mainnet --checkpoint state/checkpoint.json --checkpoint-out state/checkpoint.json --cache-proof --json > "$OUT" 2> "results/$DAY.err"
-          fi
-          RC=$?
-          echo "rc=$RC" >> "$GITHUB_OUTPUT"
-          echo "out=$OUT" >> "$GITHUB_OUTPUT"
-          exit $RC
+          echo "a run from sequence 0 asks more than the public endpoint answers in a job's time: the keyed endpoint's job reads it"
+          echo "again=true" >> "$GITHUB_OUTPUT"
       - name: Summarise
-        if: steps.mode.outputs.skip != 'true'
+        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'incremental' && steps.judge.outputs.again != 'true'
         run: |
-          node scripts/summarise-result.mjs "${{ steps.run.outputs.out }}" "${{ steps.run.outputs.rc }}" "${{ steps.mode.outputs.mode }}" >> results/README.md
+          node scripts/summarise-result.mjs "${{ steps.run.outputs.out }}" "${{ steps.judge.outputs.rc }}" "${{ steps.mode.outputs.mode }}" >> results/README.md
           tail -3 results/README.md
       - name: Commit the result and the checkpoint
-        if: steps.mode.outputs.skip != 'true'
+        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'incremental' && steps.judge.outputs.again != 'true'
+        env:
+          BRANCH: ${{ github.ref_name }}
         run: |
           git config user.name "byk-verifier"
           git config user.email "bykarantelicom@users.noreply.github.com"
           git add results state
-          git commit -m "verify ${{ steps.mode.outputs.day }}: ${{ steps.mode.outputs.mode }} run, exit ${{ steps.run.outputs.rc }}" || echo "nothing to commit"
-          # main may have moved during a long run (a workflow or README change pushed meanwhile): rebase, then push.
-          git pull --rebase origin main
-          git push
+          git commit -m "verify ${{ steps.mode.outputs.day }}: ${{ steps.mode.outputs.mode }} run, exit ${{ steps.judge.outputs.rc }}" || echo "nothing to commit"
+          # the branch may have moved during a long run (a workflow or README change pushed meanwhile): rebase, then push.
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"
       - name: Fail the job when the verdict did not pass
-        if: steps.mode.outputs.skip != 'true' && steps.run.outputs.rc != '0'
+        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'incremental' && steps.judge.outputs.again != 'true' && steps.judge.outputs.rc != '0'
+        run: exit 1
+  # The keyed endpoint's job: the Sunday run from sequence 0, and a daily run once more when the public endpoint's
+  # attempt was not a clean pass. A job of its own: a fresh checkout (the first job committed nothing, so the checkpoint
+  # is the one that attempt started from) and its own time limit (a run from sequence 0 takes hours).
+  keyed:
+    needs: verify
+    if: needs.verify.outputs.again == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      STREAM: 46b69e107bc75175e86a336662311c6e198bbf0dab271c06bc5248888238f66d
+      BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0, pinned 2026-10-22
+        with:
+          ref: ${{ github.ref_name }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0, pinned 2026-10-22
+        with:
+          node-version: "22"
+      - name: Run the verifier on the keyed Solana endpoint
+        id: run
+        continue-on-error: true
+        env:
+          MODE: ${{ needs.verify.outputs.mode }}
+          DAY: ${{ needs.verify.outputs.day }}
+          # how the public attempt of this day ended; empty for a run that had none (the run from sequence 0)
+          FIRST_NOTE: ${{ needs.verify.outputs.why }}
+          SOLANA_RPC_KEYED_URL: ${{ secrets.SOLANA_RPC_URL }}
+        run: bash scripts/run-day.sh "$MODE" "$DAY" keyed
+      - name: Summarise
+        run: |
+          node scripts/summarise-result.mjs "${{ steps.run.outputs.out }}" "${{ steps.run.outputs.rc }}" "${{ needs.verify.outputs.mode }}" >> results/README.md
+          tail -3 results/README.md
+      - name: Commit the result and the checkpoint
+        env:
+          BRANCH: ${{ github.ref_name }}
+          FIRST_NOTE: ${{ needs.verify.outputs.why }}
+        run: |
+          git config user.name "byk-verifier"
+          git config user.email "bykarantelicom@users.noreply.github.com"
+          git add results state
+          SECOND=""
+          if [ -n "$FIRST_NOTE" ]; then SECOND=" (second attempt, keyed endpoint)"; fi
+          git commit -m "verify ${{ needs.verify.outputs.day }}: ${{ needs.verify.outputs.mode }} run, exit ${{ steps.run.outputs.rc }}$SECOND" || echo "nothing to commit"
+          # the branch may have moved during a long run (a workflow or README change pushed meanwhile): rebase, then push.
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"
+      - name: Fail the job when the verdict did not pass
+        if: steps.run.outputs.rc != '0'
         run: exit 1

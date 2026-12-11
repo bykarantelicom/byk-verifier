@@ -32,7 +32,8 @@ serves the records and the audit paths the example reads.
 ```
 node byk-verify.mjs --stream <stream id> [--network mainnet|devnet] [--to <sequence>] [--json]
                     [--solana-rpc <url>] [--base-rpc <url>] [--base-scan windows|range] [--base-from-block <n>] [--no-base]
-                    [--base-extension-hours <h>] [--checkpoint <file>] [--checkpoint-out <file>] [--cache-proof] [--help]
+                    [--base-extension-hours <h>] [--checkpoint <file>] [--checkpoint-out <file>] [--cache-proof]
+                    [--solana-gap-ms <ms>] [--solana-concurrency <n>] [--help]
 ```
 
 The stream id of the public stream is `46b69e107bc75175e86a336662311c6e198bbf0dab271c06bc5248888238f66d` (BYK.DATALAYER.BETA1,
@@ -89,8 +90,19 @@ from the contract and keep only admissible attestations.
 Nothing the verifier prints or writes carries an endpoint's path or query string: a keyed URL is cut to its host in
 every message (the daily run below commits its output to this public repository).
 
-A full run walks every sequence since genesis: on the public Solana endpoint that is hours for a month-old stream
-(about eight requests a second), on an archive endpoint of your own under an hour. `--to <sequence>` bounds it.
+A full run walks every sequence since genesis, about two requests a sequence, and how long that takes is the
+endpoint's business. The reader starts a request no sooner than 125 ms after the one before it (about eight a
+second; `--solana-gap-ms <ms>` sets another pace) and asks one question after the other (`--solana-concurrency <n>`
+lets up to n wait for their answers at a time, which shortens a run only on an endpoint that answers slowly and
+allows the pace). The public endpoint counts by method and by the caller's address: on 11 December 2026 its own
+headers allowed ten requests per ten seconds of each of the two history calls a run is made of
+(`getSignaturesForAddress`, `getTransaction`), so a run there reads about one sequence a second whatever the
+options. The default pace runs into that limit and waits the refusals out; `--solana-gap-ms 550` asks at the pace the
+endpoint allows. A day of the stream (288 sequences) is minutes there; a full run of the stream as it stood that day
+(24,300 sequences) is about seven hours at that limit, and under three on a keyed archive endpoint at the default pace.
+`--to <sequence>` bounds a run. The run's last line and its JSON (`solana_requests`: `sent`, `refused`) say how many
+Solana requests it sent and how many were answered 429: a run that took long with few refusals met an endpoint that
+answers slowly, one with many met its rate limit.
 
 ### Continue from your own checkpoint
 
@@ -118,7 +130,33 @@ with a `cache_proof` block; a new admissible anchor under a cached key, a pruned
 list leaves the verdict RESUMED with the reason. The proof covers the Solana witness, which carries the verdict under
 the beta profile; the Base copies of cached sequences are not read again (the Sunday run looks for every expected copy
 once more). The daily run has two scheduled slots, 06:20 and 08:50 UTC; the second does nothing when the day's result is already committed (GitHub delays or drops scheduled runs under load, seen on 19 October 2026). The daily run in this repository passes the flag; the Sunday run reads everything from sequence 0
-regardless. On an archive endpoint the proof costs about one request a sequence.
+regardless. On an archive endpoint the proof costs about one request a sequence. That is one request for every
+sequence since genesis in every run, 288 more each day: 23,944 on 11 December 2026, more than the public endpoint
+answers in six hours and most of a keyed free plan's month. The daily run in this repository carried the proof from
+19 October to 11 December 2026 and does not since (below); the flag is there for an endpoint that carries it.
+
+### The daily run in this repository
+
+`.github/workflows/verify.yml`, since 12 December 2026:
+
+- **Monday to Saturday** a run from the committed checkpoint reads the sequences since the last run. Its verdict is
+  RESUMED: the sequences before the checkpoint rely on the run that wrote it. Solana is read from the public archive
+  endpoint (`https://api.mainnet-beta.solana.com`, the reader's default) with no key and no account, the endpoint
+  anybody who repeats the run would use, at the pace that endpoint allows. When that attempt is not a clean pass (the
+  run did not end, did not pass, or left an enumeration incomplete; `scripts/judge-result.mjs`), a second job reads
+  the day once more, from the same checkpoint, on a keyed endpoint, and that result is the one committed: the commit
+  message says "second attempt, keyed endpoint" and the first line of the day's `.err` file says how the first
+  attempt ended. A second endpoint may change the day's answer and never weakens it: an anchor an endpoint returns is
+  checked by the reader itself (the transaction, the memo, the signatures of the manifest), so "found" does not rest
+  on the endpoint's word, while "not found", a refused call and a history that stops short do.
+- **Every Sunday** a FULL run reads every sequence since genesis again, on the keyed endpoint (the public one would
+  take seven hours), and looks for every expected Base copy once more. That is the full rc6 13.7 verdict, once a week.
+
+From 19 October to 11 December 2026 the daily run also carried the cache proof, which made each day's verdict the
+full one, and every run read the keyed endpoint. The proof had grown to 23,944 requests a day; the keyed endpoint is
+a free plan whose allowance other readers of ours share, and the public endpoint answers that many in about seven
+hours. So the daily verdict is RESUMED again and the full verdict is weekly, as the two were before the proof. Base
+is read from a keyed free endpoint in every run, as before.
 
 ## Change one digit
 
