@@ -74,3 +74,4 @@ requests the run sent and how many the endpoint refused for pace.
 | 2026-12-09 07:45 | incremental | PASS (full, cache proof held) | 288 of 288 CANONICAL | head 23655 | Base complete, copies 1 of 1 | exit 0 |
 | 2026-12-10 07:46 | incremental | PASS (full, cache proof held) | 289 of 289 CANONICAL | head 23944 | Base complete, copies 1 of 1 | exit 0 |
 | 2026-12-11 03:23 | incremental | PASS (full, cache proof held) | 232 of 232 CANONICAL | head 24176 | Base complete, copies 1 of 1 | exit 0 |
+| 2026-12-12 02:01 | incremental | PASS (resumed) | 272 of 272 CANONICAL | head 24448 | Base complete, copies 1 of 1 | exit 0 |
