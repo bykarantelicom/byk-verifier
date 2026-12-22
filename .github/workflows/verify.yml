@@ -7,7 +7,14 @@
 # note at the top of the day's .err file and the commit message say so (scripts/run-day.sh says why a second endpoint
 # may change the answer and never weakens it).
 # Every Sunday: a FULL run from sequence 0 (the rc6 13.7 verdict on the Solana evidence), on the keyed endpoint: the
-# public one allows about one sequence a second, seven hours for the stream as it stood on 11 Dec 2026.
+# public one allows about one sequence a second, seven hours for the stream as it stood on 11 Dec 2026. Since 23 Dec
+# 2026 the keyed endpoint is asked at 250 ms between two requests, not at the reader's default 125: that plan's
+# allowance by the second is one total which other readers of ours share, and at the default pace it refused one
+# request in fourteen of the Sunday run (scripts/run-day.sh has the measurement). A run from sequence 0 keeps 250 ms
+# only while its walk fits 270 of the job's 340 minutes; after that the script asks at the pace that fits, never under
+# the reader's default, and it asks the reader's default when the committed checkpoint does not say how long the
+# stream is. A run dispatched by hand can be given a pace for the keyed job (the keyed_gap input), which is then kept
+# as given; every other run is asked at the script's pace.
 # From 19 Oct to 11 Dec 2026 the daily run also carried the rc6 13.7 cache proof (one question for every sequence since
 # genesis, which made each day's verdict FULL) and every run read the keyed endpoint. On 11 Dec the proof was 23,944
 # questions a day and 288 more every day: more than the public endpoint answers in a job's time, and most of the keyed
@@ -34,6 +41,10 @@ on:
         description: "incremental (from the committed checkpoint) or full (from sequence 0)"
         required: false
         default: "incremental"
+      keyed_gap:
+        description: "the keyed job's least milliseconds between two Solana requests, 10 to 5000 (empty: the pace in scripts/run-day.sh)"
+        required: false
+        default: ""
 permissions:
   contents: write
 concurrency:
@@ -73,9 +84,18 @@ jobs:
         env:
           # the dispatch input reaches the shell as an environment variable, never as interpolated script text (2026-10-22)
           MODE_INPUT: ${{ github.event.inputs.mode }}
+          GAP_INPUT: ${{ github.event.inputs.keyed_gap }}
         run: |
           MODE="$MODE_INPUT"
           case "$MODE" in ""|full|incremental) ;; *) echo "unknown mode: $MODE" >&2; exit 1 ;; esac
+          # The keyed job's pace for this one run is refused HERE when it is no pace: this job then fails, the keyed
+          # job does not start and nothing is committed (refused there, the day would get a line without a result).
+          case "$GAP_INPUT" in *[!0-9]*) echo "keyed_gap takes a whole number of milliseconds from 10 to 5000" >&2; exit 1 ;; esac
+          if [ -n "$GAP_INPUT" ]; then
+            if [ "${#GAP_INPUT}" -gt 4 ] || [ "$((10#$GAP_INPUT))" -lt 10 ] || [ "$((10#$GAP_INPUT))" -gt 5000 ]; then
+              echo "keyed_gap takes a whole number of milliseconds from 10 to 5000" >&2; exit 1
+            fi
+          fi
           if [ -z "$MODE" ]; then
             if [ "${{ github.event.schedule }}" = "40 7 * * 0" ]; then MODE=full; else MODE=incremental; fi
           fi
@@ -165,6 +185,10 @@ jobs:
           # how the public attempt of this day ended; empty for a run that had none (the run from sequence 0)
           FIRST_NOTE: ${{ needs.verify.outputs.why }}
           SOLANA_RPC_KEYED_URL: ${{ secrets.SOLANA_RPC_URL }}
+          # the pace a dispatch asked for, checked by the first job; empty for every other run, and the script's own
+          # pace then holds (250 ms, or the shorter one a run from sequence 0 needs to fit its time). It reaches the
+          # shell as an environment variable, never as script text.
+          KEYED_GAP_MS: ${{ github.event.inputs.keyed_gap }}
         run: bash scripts/run-day.sh "$MODE" "$DAY" keyed
       - name: Summarise
         run: |

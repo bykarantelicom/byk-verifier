@@ -151,6 +151,18 @@ answers in six hours and most of a keyed free plan's month. The daily run in thi
   on the endpoint's word, while "not found", a refused call and a history that stops short do.
 - **Every Sunday** a FULL run reads every sequence since genesis again, on the keyed endpoint (the public one would
   take seven hours), and looks for every expected Base copy once more. That is the full rc6 13.7 verdict, once a week.
+- **The keyed endpoint's pace**, since 23 December 2026: 250 ms between two requests (`--solana-gap-ms 250`), not the
+  reader's default 125. That endpoint is a free plan whose allowance by the second is one total which other readers
+  of ours share. At the default pace the Sunday run of 20 December was refused 4,177 of its 57,925 requests; two
+  rehearsals of the same 1,501 sequences on 22 December were refused 161 of 3,172 requests at 150 ms and none of
+  3,011 at 250 ms. A sequence is then two requests, half a second, and a run from sequence 0 takes about a quarter
+  longer (computed for the 28,850 sequences of 27 December: about four hours; a job here may take 340 minutes).
+  The stream grows by 2,016 sequences a week, so the Sunday run keeps 250 ms only while its walk fits 270 minutes at
+  that pace (about 32,400 sequences, the Sunday of 10 January 2027); from then on it is asked at the pace that fits,
+  and never under the reader's default. The length is read from the committed checkpoint (its sequence, and one
+  more for every five minutes since it was written); when nothing says how long the stream is, the reader's
+  default is asked. `scripts/run-day.sh` holds the rule and says in the job's log which pace it asked; the
+  workflow's `keyed_gap` input sets a pace for a single run.
 
 From 19 October to 11 December 2026 the daily run also carried the cache proof, which made each day's verdict the
 full one, and every run read the keyed endpoint. The proof had grown to 23,944 requests a day; the keyed endpoint is
