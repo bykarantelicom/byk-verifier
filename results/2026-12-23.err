@@ -1,0 +1,3 @@
+note: this day's first attempt read Solana from the public endpoint and was not a clean pass (it did not pass, a Solana enumeration was incomplete). This result is the second attempt's, on the keyed endpoint. Its messages follow.
+(node:2140) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
